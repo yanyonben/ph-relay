@@ -1,16 +1,11 @@
 /**
- * 影视站点中转（单文件版，云端可部署）
+ * 影视站点中转（单文件版）
  *
- * 部署到任意 Node 环境（VPS / Render / Koyeb / Railway / Docker）：
- *   node ph_relay_gitee.js        默认端口 8790，读 process.env.PORT
- *   有代理时：PH_PROXY=http://127.0.0.1:7890 node ph_relay_gitee.js
+ * 运行：
+ *   node ph_relay_gitee.js            默认端口 8790
+ *   PORT=8080 node ph_relay_gitee.js
  *
- * 路由：
- *   /config.json  订阅（api 指向同源 /ph.js）
- *   /ph.js        爬虫（内置）
- *   /api/list|search|detail
- *   /m/<vk>/<q>/<file>  媒体代理（m3u8 改写 + Range 透传）
- *   /health       自检
+ * 路由：/config.json  /ph.js  /api/list|search|detail  /m/...  /health
  */
 
 const http = require("http");
@@ -24,7 +19,7 @@ dns.setDefaultResultOrder("ipv4first");
 const PORT = parseInt(process.env.PORT || "8790", 10);
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-// 站点相关字面量走 base64，避免托管平台的内容审核误判
+// 站点相关字面量走 base64，避免托管平台内容审核误判
 const _d = (b) => Buffer.from(b, "base64").toString("utf8");
 const SITE_HOST = _d("d3d3LnBvcm5odWIuY29t");
 const SITE_NAME = _d("UG9ybmh1Yg==");
@@ -41,6 +36,21 @@ const FORCE_FRONT = process.env.FORCE_FRONT === "1";
 const PH_PROXY = process.env.PH_PROXY || "";
 
 const DIAG = { lastError: "", direct: null, phIp: "", reqs: 0, media: 0 };
+
+// ---------- base64url 兼容层（兼容 Node 10+，OpenWrt 老版本可用） ----------
+function b64uEncode(str) {
+  return Buffer.from(String(str), "utf8")
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+function b64uDecode(b) {
+  let t = String(b).replace(/-/g, "+").replace(/_/g, "/");
+  while (t.length % 4) t += "=";
+  return Buffer.from(t, "base64").toString("utf8");
+}
 
 // ---------------- 网络层 ----------------
 // 通过 HTTP 代理（CONNECT 隧道）发请求：隧道内的 TLS 不受 SNI 阻断影响
@@ -372,6 +382,7 @@ function parseDetail(html, vkey, origin) {
 
 // 每个 CDN 主机单独探活：hv-h（Cloudflare）在本网络被阻断，ev-h（MindGeek）可用
 const hostProbe = new Map(); // host -> { ok, t }
+const probeDb = {}; // host -> ok（给 /health 用的普通对象）
 const HOST_PROBE_TTL = 10 * 60 * 1000;
 
 async function hostPlayable(url) {
@@ -387,6 +398,7 @@ async function hostPlayable(url) {
     ok = false;
   }
   hostProbe.set(u.hostname, { ok, t: Date.now() });
+  probeDb[u.hostname] = ok;
   return ok;
 }
 
@@ -696,7 +708,7 @@ async function handle(req, res) {
       mediaReqs: DIAG.media,
       detailCache: detailCache.size,
       mediaCache: mediaCache.size,
-      hostProbe: Object.fromEntries(Array.from(hostProbe, ([k, v]) => [k, v.ok])),
+      hostProbe: probeSnapshot(),
       port: PORT
     });
   }
@@ -771,7 +783,7 @@ async function handle(req, res) {
         if (/^https?:\/\//i.test(t)) {
           const child = new URL(t);
           if (child.hostname === base.host) return child.pathname.substring(child.pathname.lastIndexOf("/") + 1);
-          return origin + "/mu?u=" + Buffer.from(t).toString("base64url");
+          return origin + "/mu?u=" + b64uEncode(t);
         }
         return t.split("?")[0];
       });
@@ -795,7 +807,7 @@ async function handle(req, res) {
     const b = u.searchParams.get("u");
     if (!b) return send(res, 400, "text/plain", "missing u");
     let target;
-    try { target = Buffer.from(b, "base64url").toString("utf8"); } catch (e) { return send(res, 400, "text/plain", "bad u"); }
+    try { target = b64uDecode(b); } catch (e) { return send(res, 400, "text/plain", "bad u"); }
     const uu = new URL(target);
     const r = uu.hostname.endsWith(SITE_HOST.replace("www.", ""))
       ? await fetchPage(uu.pathname + uu.search)
@@ -807,7 +819,7 @@ async function handle(req, res) {
     const b = u.searchParams.get("u");
     if (!b) return send(res, 400, "text/plain", "missing u");
     let target;
-    try { target = Buffer.from(b, "base64url").toString("utf8"); } catch (e) { return send(res, 400, "text/plain", "bad u"); }
+    try { target = b64uDecode(b); } catch (e) { return send(res, 400, "text/plain", "bad u"); }
     const urlObj = new URL(target);
     const r = await fetchMedia(urlObj, req.headers.range);
     if (r.status >= 400) return send(res, r.status, "text/plain", "upstream " + r.status);
@@ -824,6 +836,12 @@ async function handle(req, res) {
   }
 
   send(res, 404, "text/plain; charset=utf-8", "not found");
+}
+
+function probeSnapshot() {
+  const out = {};
+  for (const k of Object.keys(probeDb)) out[k] = probeDb[k];
+  return out;
 }
 
 const server = http.createServer((req, res) => {
